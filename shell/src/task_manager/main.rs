@@ -11,6 +11,8 @@ mod hardware;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
+mod instance;
+#[cfg(windows)]
 mod integration;
 #[cfg(windows)]
 mod intel_temperature;

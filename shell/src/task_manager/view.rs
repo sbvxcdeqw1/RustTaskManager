@@ -35,7 +35,8 @@ use super::layout::SavedLayout;
 use super::row_text::RowText;
 use super::sample::{self, Process, Sampler, Snapshot};
 use super::{
-    charts, chrome, icons::Icons, menu, performance, scroll, services, startup, theme, tree,
+    charts, chrome, icons::Icons, instance, menu, performance, scroll, services, startup, theme,
+    tree,
 };
 
 const SEARCH: usize = 1;
@@ -145,7 +146,11 @@ thread_local! { static UI: RefCell<Option<View>> = const { RefCell::new(None) };
 
 pub fn run() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|argument| argument == "--sample") {
+    let mode = args.next();
+    if mode
+        .as_deref()
+        .is_some_and(|argument| argument == "--sample")
+    {
         let output = args
             .next()
             .ok_or_else(|| io::Error::other("Укажи путь для отчёта"))?;
@@ -211,6 +216,12 @@ pub fn run() -> io::Result<()> {
             ),
         );
     }
+    let replacement = mode
+        .as_deref()
+        .is_some_and(|argument| argument == "--elevated-window");
+    let Some(_primary) = instance::acquire(replacement)? else {
+        return Ok(());
+    };
     let (window, view) = View::create()?;
     let show = view.saved_layout.restore(window);
     UI.with(|state| state.replace(Some(view)));
@@ -219,6 +230,9 @@ pub fn run() -> io::Result<()> {
         UpdateWindow(window);
     }
     with_ui(View::start);
+    if replacement {
+        instance::bring_forward(window);
+    }
     let mut message = MSG::default();
     loop {
         match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
@@ -329,7 +343,7 @@ impl View {
             if InitCommonControlsEx(&init) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let class = w!("RustExplorer.ProcessMonitor");
+            let class = instance::CLASS;
             let brush = CreateSolidBrush(BACKGROUND);
             let initial_dpi = GetDpiForSystem().max(96) as i32;
             if RegisterClassW(&WNDCLASSW {
@@ -359,6 +373,7 @@ impl View {
                 instance,
                 null(),
             ))?;
+            instance::allow_activation(window);
             let dark = 1i32;
             DwmSetWindowAttribute(
                 window,
@@ -2416,7 +2431,7 @@ fn elevate(window: HWND) {
             window,
             w!("runas"),
             filename.as_ptr(),
-            null(),
+            instance::REPLACE,
             null(),
             SW_SHOWNORMAL,
         )
@@ -2976,6 +2991,7 @@ unsafe extern "system" fn procedure(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        instance::ACTIVATE if wparam == 0 && lparam == 0 => instance::bring_forward(window),
         WM_NCCALCSIZE => {
             chrome::layout_client(window, lparam);
             return 0;

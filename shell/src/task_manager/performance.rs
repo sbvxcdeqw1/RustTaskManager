@@ -86,6 +86,7 @@ impl Graphs {
 
 pub struct Counters {
     query: PDH_HQUERY,
+    detail_query: PDH_HQUERY,
     disk: PDH_HCOUNTER,
     disk_read: PDH_HCOUNTER,
     disk_write: PDH_HCOUNTER,
@@ -107,9 +108,11 @@ pub struct Counters {
 
 impl Drop for Counters {
     fn drop(&mut self) {
-        if !self.query.is_null() {
-            unsafe {
-                PdhCloseQuery(self.query);
+        for query in [self.query, self.detail_query] {
+            if !query.is_null() {
+                unsafe {
+                    PdhCloseQuery(query);
+                }
             }
         }
     }
@@ -120,6 +123,7 @@ impl Counters {
         let adapters = hardware::gpus();
         let mut source = Self {
             query: null_mut(),
+            detail_query: null_mut(),
             disk: null_mut(),
             disk_read: null_mut(),
             disk_write: null_mut(),
@@ -140,42 +144,50 @@ impl Counters {
         };
         unsafe {
             if PdhOpenQueryW(null(), 0, &mut source.query) == 0 {
+                PdhOpenQueryW(null(), 0, &mut source.detail_query);
                 for (path, counter) in [
                     ("\\PhysicalDisk(*)\\% Idle Time", &mut source.disk),
-                    (
-                        "\\PhysicalDisk(*)\\Disk Read Bytes/sec",
-                        &mut source.disk_read,
-                    ),
-                    (
-                        "\\PhysicalDisk(*)\\Disk Write Bytes/sec",
-                        &mut source.disk_write,
-                    ),
-                    (
-                        "\\PhysicalDisk(*)\\Avg. Disk sec/Transfer",
-                        &mut source.disk_latency,
-                    ),
-                    (
-                        "\\Processor Information(_Total)\\% Processor Performance",
-                        &mut source.processor_performance,
-                    ),
                     ("\\Network Interface(*)\\Bytes Received/sec", &mut source.rx),
                     ("\\Network Interface(*)\\Bytes Sent/sec", &mut source.tx),
                     ("\\GPU Engine(*)\\Utilization Percentage", &mut source.gpu),
-                    (
-                        "\\GPU Adapter Memory(*)\\Dedicated Usage",
-                        &mut source.gpu_dedicated,
-                    ),
-                    (
-                        "\\GPU Adapter Memory(*)\\Shared Usage",
-                        &mut source.gpu_shared,
-                    ),
-                    (
-                        "\\Processor Information(_Total)\\Processor Frequency",
-                        &mut source.frequency,
-                    ),
                 ] {
                     let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
                     PdhAddEnglishCounterW(source.query, path.as_ptr(), 0, counter);
+                }
+                if !source.detail_query.is_null() {
+                    for (path, counter) in [
+                        (
+                            "\\PhysicalDisk(*)\\Disk Read Bytes/sec",
+                            &mut source.disk_read,
+                        ),
+                        (
+                            "\\PhysicalDisk(*)\\Disk Write Bytes/sec",
+                            &mut source.disk_write,
+                        ),
+                        (
+                            "\\PhysicalDisk(*)\\Avg. Disk sec/Transfer",
+                            &mut source.disk_latency,
+                        ),
+                        (
+                            "\\Processor Information(_Total)\\% Processor Performance",
+                            &mut source.processor_performance,
+                        ),
+                        (
+                            "\\GPU Adapter Memory(*)\\Dedicated Usage",
+                            &mut source.gpu_dedicated,
+                        ),
+                        (
+                            "\\GPU Adapter Memory(*)\\Shared Usage",
+                            &mut source.gpu_shared,
+                        ),
+                        (
+                            "\\Processor Information(_Total)\\Processor Frequency",
+                            &mut source.frequency,
+                        ),
+                    ] {
+                        let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+                        PdhAddEnglishCounterW(source.detail_query, path.as_ptr(), 0, counter);
+                    }
                 }
             }
         }
@@ -229,12 +241,15 @@ impl Counters {
         }
     }
 
-    pub fn readings(&mut self, cpu: Option<f64>, memory: &Memory) -> Vec<Reading> {
+    pub fn readings(&mut self, cpu: Option<f64>, memory: &Memory, detailed: bool) -> Vec<Reading> {
         let mut data = Vec::new();
         self.gpu_process = None;
         let counters_ready =
             !self.query.is_null() && unsafe { PdhCollectQueryData(self.query) } == 0;
-        let current_mhz = counters_ready
+        let detail_ready = detailed
+            && !self.detail_query.is_null()
+            && unsafe { PdhCollectQueryData(self.detail_query) } == 0;
+        let current_mhz = detail_ready
             .then(|| {
                 self.cpu_info
                     .as_ref()
@@ -245,7 +260,7 @@ impl Counters {
             })
             .flatten();
         if let Some(value) = cpu {
-            let temperature = self.temperatures.cpu();
+            let temperature = detailed.then(|| self.temperatures.cpu()).flatten();
             let mut info = Vec::new();
             if let Some(cpu) = &self.cpu_info {
                 if cpu.cores > 0 {
@@ -321,10 +336,20 @@ impl Counters {
         if !counters_ready {
             return data;
         }
-        let reads: BTreeMap<_, _> = self.read(self.disk_read).into_iter().collect();
-        let writes: BTreeMap<_, _> = self.read(self.disk_write).into_iter().collect();
-        let latency: BTreeMap<_, _> = self.read(self.disk_latency).into_iter().collect();
-        self.devices.refresh_adapters();
+        let [read, write, response] = [self.disk_read, self.disk_write, self.disk_latency];
+        let mut read_detail = |counter| {
+            if detail_ready {
+                self.read(counter)
+            } else {
+                Vec::new()
+            }
+        };
+        let reads: BTreeMap<_, _> = read_detail(read).into_iter().collect();
+        let writes: BTreeMap<_, _> = read_detail(write).into_iter().collect();
+        let latency: BTreeMap<_, _> = read_detail(response).into_iter().collect();
+        if detailed {
+            self.devices.refresh_adapters();
+        }
         for (name, idle) in self
             .read(self.disk)
             .into_iter()
@@ -348,7 +373,7 @@ impl Counters {
             }
             let mut model = String::new();
             let mut kind = String::new();
-            if let Some(disk) = self.devices.disk(&name) {
+            if let Some(disk) = detailed.then(|| self.devices.disk(&name)).flatten() {
                 model.clone_from(&disk.model);
                 kind.clone_from(&disk.kind);
                 let mut specs = Vec::new();
@@ -457,8 +482,16 @@ impl Counters {
         if !by_process.is_empty() {
             self.gpu_process = Some(by_process);
         }
-        let dedicated = by_luid(self.read(self.gpu_dedicated));
-        let shared = by_luid(self.read(self.gpu_shared));
+        let dedicated = if detail_ready {
+            by_luid(self.read(self.gpu_dedicated))
+        } else {
+            BTreeMap::new()
+        };
+        let shared = if detail_ready {
+            by_luid(self.read(self.gpu_shared))
+        } else {
+            BTreeMap::new()
+        };
         for (index, adapter) in self.adapters.iter().enumerate() {
             let mut value: Option<f64> = None;
             let mut tracks: Vec<Track> = ["3D", "Copy", "Video Encode", "Video Decode"]
@@ -503,7 +536,9 @@ impl Counters {
                 ceiling: adapter.shared.max(1) as f64,
                 memory: true,
             });
-            let temperature = self.temperatures.gpu(adapter.id);
+            let temperature = detailed
+                .then(|| self.temperatures.gpu(adapter.id))
+                .flatten();
             let used = |sample: Option<f64>, capacity: u64| {
                 format!(
                     "{} / {}",

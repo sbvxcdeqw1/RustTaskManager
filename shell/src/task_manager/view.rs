@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr::{null, null_mut};
@@ -33,7 +33,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
 use super::layout::SavedLayout;
-use super::row_text::RowText;
 use super::sample::{self, Process, Sampler, Snapshot};
 use super::{
     charts, chrome, icons::Icons, instance, menu, performance, scroll, services, startup, theme,
@@ -127,7 +126,7 @@ impl Page {
 }
 
 enum Request {
-    Sample(bool),
+    Sample(Page),
     Pause,
     Services,
     ServiceAction(String, services::Action),
@@ -151,18 +150,19 @@ pub fn run() -> io::Result<()> {
     let mode = args.next();
     if mode
         .as_deref()
-        .is_some_and(|argument| argument == "--sample")
+        .is_some_and(|arg| arg == "--sample" || arg == "--sample-processes")
     {
+        let detailed = mode.as_deref().is_some_and(|arg| arg == "--sample");
         let output = args
             .next()
             .ok_or_else(|| io::Error::other("Укажи путь для отчёта"))?;
         let mut sampler = Sampler::default();
-        sampler.snapshot()?;
+        sampler.snapshot(detailed)?;
         let inspect = args
             .next()
             .and_then(|arg| arg.to_str()?.parse::<u32>().ok());
         std::thread::sleep(Duration::from_millis(1500));
-        let snapshot = sampler.snapshot()?;
+        let snapshot = sampler.snapshot(detailed)?;
         let working = snapshot
             .processes
             .iter()
@@ -261,6 +261,16 @@ pub fn run() -> io::Result<()> {
     }
 }
 
+struct RowTile(HBITMAP);
+
+impl Drop for RowTile {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.0);
+        }
+    }
+}
+
 struct View {
     window: HWND,
     search: HWND,
@@ -309,8 +319,9 @@ struct View {
     saved_layout: SavedLayout,
     needs_column_fit: bool,
     row_icon_size: (i32, i32),
-    row_text: Option<RowText>,
-    row_labels: Vec<(String, RECT)>,
+    paint_selection: isize,
+    row_tiles: HashMap<(usize, bool, bool), RowTile>,
+    row_dc: HDC,
     table_right: i32,
     row_sizing: HIMAGELIST,
     shares: bool,
@@ -320,6 +331,11 @@ struct View {
 
 impl Drop for View {
     fn drop(&mut self) {
+        if !self.row_dc.is_null() {
+            unsafe {
+                DeleteDC(self.row_dc);
+            }
+        }
         if self.row_sizing != 0 {
             unsafe {
                 ImageList_Destroy(self.row_sizing);
@@ -539,6 +555,10 @@ impl View {
                             COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
                         };
                         let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                         let mut sampler = Sampler::default();
                         let mut services = services::Inventory::default();
                         let mut icons = Arc::new(Icons::default());
@@ -568,12 +588,16 @@ impl View {
                                     autostart = startup::entries();
                                     startup = Some(autostart.clone());
                                 }
-                                Request::Sample(include_services) => {
-                                    snapshot = sampler.snapshot().ok();
-                                    if include_services {
+                                Request::Sample(page) => match page {
+                                    Page::Performance | Page::Processes => {
+                                        snapshot = sampler.snapshot(page == Page::Performance).ok()
+                                    }
+                                    Page::Services => {
+                                        sampler.pause();
                                         service_rows = services.snapshot(false);
                                     }
-                                }
+                                    Page::Startup => sampler.pause(),
+                                },
                             }
 
                             if com {
@@ -665,8 +689,9 @@ impl View {
                 saved_layout: SavedLayout::load(),
                 needs_column_fit: false,
                 row_icon_size: (0, 0),
-                row_text: None,
-                row_labels: Vec::new(),
+                paint_selection: -1,
+                row_tiles: HashMap::new(),
+                row_dc: null_mut(),
                 table_right: 0,
                 row_sizing: 0,
                 shares: false,
@@ -698,11 +723,8 @@ impl View {
     }
 
     fn request(&mut self) {
-        if self.sampling && !self.at_work {
-            self.at_work = self
-                .outgoing
-                .send(Request::Sample(self.page == Page::Services))
-                .is_ok();
+        if self.sampling && !self.at_work && self.page != Page::Startup {
+            self.at_work = self.outgoing.send(Request::Sample(self.page)).is_ok();
         }
     }
 
@@ -749,6 +771,8 @@ impl View {
                     .min(self.graphs.series.len().saturating_sub(1));
                 self.clamp_graph_scroll();
             }
+            let has_services = update.services.is_some() || update.service_action_error.is_some();
+            let has_startup = update.startup.is_some();
             if let Some(result) = update.services {
                 match result {
                     Ok(rows) => {
@@ -765,8 +789,12 @@ impl View {
                 self.startup = startup;
             }
             self.icons = update.icons;
-            self.rebuild(selection);
-            self.select_service(service.as_deref());
+            if (self.page != Page::Services || has_services)
+                && (self.page != Page::Startup || has_startup)
+            {
+                self.rebuild(selection);
+                self.select_service(service.as_deref());
+            }
         }
     }
 
@@ -775,6 +803,9 @@ impl View {
             return;
         }
         let previous = self.page.columns().len();
+        if matches!(page, Page::Startup | Page::Services) {
+            let _ = self.outgoing.send(Request::Pause);
+        }
         unsafe {
             SendMessageW(self.window, WM_SETREDRAW, 0, 0);
             SendMessageW(self.list, WM_SETREDRAW, 0, 0);
@@ -892,6 +923,7 @@ impl View {
     }
 
     fn layout(&mut self) {
+        self.row_tiles.clear();
         let mut bounds = RECT::default();
         let dpi = unsafe { GetDpiForWindow(self.window) }.max(96) as i32;
         let px = |value| (value * dpi + 48) / 96;
@@ -917,7 +949,6 @@ impl View {
                 );
                 self.fonts = fonts;
                 self.nav_width = self.measure_navigation_width();
-                self.row_text = RowText::new(dpi);
                 self.measure_process_widths();
                 let images = ImageList_Create(1, px(TABLE_ROW_SIZE), ILC_COLOR32, 1, 1);
                 if images != 0 {
@@ -1239,6 +1270,7 @@ impl View {
     }
 
     fn rebuild(&mut self, keep: Option<(u32, Option<u64>)>) {
+        self.row_tiles.clear();
         let query = get_text(self.search).trim().to_lowercase();
         if self.page != Page::Processes {
             self.rebuild_page(&query);
@@ -1284,30 +1316,43 @@ impl View {
         self.indices = std::mem::take(&mut composed.indices);
         self.process_tree = composed;
         unsafe {
-            let mask = LVIS_SELECTED | LVIS_FOCUSED;
-            let clear = LVITEMW {
-                stateMask: mask,
-                ..Default::default()
-            };
-            SendMessageW(
+            let current = SendMessageW(
                 self.list,
-                LVM_SETITEMSTATE,
+                LVM_GETNEXTITEM,
                 usize::MAX,
-                (&raw const clear) as LPARAM,
+                LVNI_SELECTED as LPARAM,
             );
-            SendMessageW(
-                self.list,
-                LVM_SETITEMCOUNT,
-                self.indices.len(),
-                (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as LPARAM,
-            );
-            if let Some(position) = keep.and_then(|id| {
+            let restored = keep.and_then(|id| {
                 self.indices.iter().position(|&n| {
                     self.rows
                         .get(n)
                         .is_some_and(|row| (row.pid, row.start) == id)
                 })
-            }) {
+            });
+            let current_count = SendMessageW(self.list, LVM_GETITEMCOUNT, 0, 0);
+            let mask = LVIS_SELECTED | LVIS_FOCUSED;
+            let changed = usize::try_from(current).ok() != restored;
+            if changed && current >= 0 {
+                let clear = LVITEMW {
+                    stateMask: mask,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.list,
+                    LVM_SETITEMSTATE,
+                    current as usize,
+                    (&raw const clear) as LPARAM,
+                );
+            }
+            if current_count != self.indices.len() as isize {
+                SendMessageW(
+                    self.list,
+                    LVM_SETITEMCOUNT,
+                    self.indices.len(),
+                    (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as LPARAM,
+                );
+            }
+            if changed && let Some(position) = restored {
                 let state = LVITEMW {
                     state: mask,
                     stateMask: mask,
@@ -1872,6 +1917,8 @@ impl View {
             GetClientRect(self.list, &mut client);
             MapWindowPoints(self.header, self.list, &mut origin, 1);
         }
+        let old_columns = self.column_rects;
+        let old_right = self.table_right;
         self.table_right = client.right;
         self.column_rects.fill(RECT::default());
         for index in 0..self.page.columns().len() {
@@ -1890,6 +1937,14 @@ impl View {
                 self.column_rects[index] = item;
             }
         }
+        if old_right != self.table_right
+            || old_columns
+                .iter()
+                .zip(&self.column_rects)
+                .any(|(a, b)| a.left != b.left || a.right != b.right)
+        {
+            self.row_tiles.clear();
+        }
     }
 
     fn process_cell(&mut self, draw: &mut NMLVCUSTOMDRAW) -> LRESULT {
@@ -1903,31 +1958,15 @@ impl View {
                 }
             }
             self.row_icon_size = (width, height);
-            self.row_labels.clear();
-            let post = if self.page == Page::Processes && self.row_text.is_some() {
-                CDRF_NOTIFYPOSTPAINT
-            } else {
-                0
+            self.paint_selection = unsafe {
+                SendMessageW(
+                    self.list,
+                    LVM_GETNEXTITEM,
+                    usize::MAX,
+                    LVNI_SELECTED as LPARAM,
+                )
             };
-            return (CDRF_NOTIFYITEMDRAW | post) as LRESULT;
-        }
-        if stage == CDDS_POSTPAINT {
-            if let Some(text) = &self.row_text
-                && !text.draw(draw.nmcd.hdc, &self.row_labels)
-            {
-                for (value, area) in &self.row_labels {
-                    theme::text(
-                        draw.nmcd.hdc,
-                        self.fonts.name,
-                        value,
-                        *area,
-                        theme::TEXT,
-                        DT_LEFT,
-                    );
-                }
-            }
-            self.row_labels.clear();
-            return CDRF_DODEFAULT as LRESULT;
+            return CDRF_NOTIFYITEMDRAW as LRESULT;
         }
         if stage != CDDS_ITEMPREPAINT {
             return CDRF_DODEFAULT as LRESULT;
@@ -1960,15 +1999,79 @@ impl View {
         }
         let section = self.page == Page::Processes
             && matches!(index, tree::APPLICATIONS | tree::BACKGROUND | tree::WINDOWS);
-        let selected = !section
-            && unsafe {
-                SendMessageW(
-                    self.list,
-                    LVM_GETNEXTITEM,
-                    usize::MAX,
-                    LVNI_SELECTED as LPARAM,
-                )
-            } == draw.nmcd.dwItemSpec as isize;
+        let selected = !section && self.paint_selection == draw.nmcd.dwItemSpec as isize;
+        let focused = selected && draw.nmcd.uItemState & CDIS_FOCUS != 0;
+        // A wheel gesture keeps most previously painted rows in view. Reuse
+        // their pixels until a new snapshot, layout change or selection.
+        if self.page == Page::Processes && row.right > row.left && row.right <= 4096 {
+            let width = row.right - row.left;
+            let height = row.bottom - row.top;
+            let key = (draw.nmcd.dwItemSpec, selected, focused);
+            unsafe {
+                if self.row_dc.is_null() {
+                    self.row_dc = CreateCompatibleDC(dc);
+                }
+                if !self.row_dc.is_null() {
+                    let cached = self.row_tiles.get(&key);
+                    if let Some(tile) = cached {
+                        let old = SelectObject(self.row_dc, tile.0);
+                        BitBlt(
+                            dc,
+                            row.left,
+                            row.top,
+                            width,
+                            height,
+                            self.row_dc,
+                            0,
+                            0,
+                            SRCCOPY,
+                        );
+                        SelectObject(self.row_dc, old);
+                        return CDRF_SKIPDEFAULT as LRESULT;
+                    }
+                    if self.row_tiles.len() >= 64 {
+                        self.row_tiles.clear();
+                    }
+                    let bitmap = CreateCompatibleBitmap(dc, width, height);
+                    if !bitmap.is_null() {
+                        let old = SelectObject(self.row_dc, bitmap);
+                        let mut origin = POINT::default();
+                        SetViewportOrgEx(self.row_dc, -row.left, -row.top, &mut origin);
+                        self.draw_table_row(self.row_dc, row, index, section, selected, focused);
+                        SetViewportOrgEx(self.row_dc, origin.x, origin.y, null_mut());
+                        BitBlt(
+                            dc,
+                            row.left,
+                            row.top,
+                            width,
+                            height,
+                            self.row_dc,
+                            0,
+                            0,
+                            SRCCOPY,
+                        );
+                        SelectObject(self.row_dc, old);
+                        self.row_tiles.insert(key, RowTile(bitmap));
+                        return CDRF_SKIPDEFAULT as LRESULT;
+                    }
+                }
+            }
+        }
+        self.draw_table_row(dc, row, index, section, selected, focused);
+        CDRF_SKIPDEFAULT as LRESULT
+    }
+
+    fn draw_table_row(
+        &self,
+        dc: HDC,
+        row: RECT,
+        index: usize,
+        section: bool,
+        selected: bool,
+        focused: bool,
+    ) {
+        let px = |value| self.fonts.px(value);
+        let inset = px(9);
         let base = if selected {
             theme::SELECTED
         } else if section {
@@ -1982,7 +2085,7 @@ impl View {
             ..row
         };
         if section {
-            let inset = self.scale(12);
+            let inset = px(12);
             theme::text(
                 dc,
                 self.fonts.strong,
@@ -2015,7 +2118,6 @@ impl View {
                         ((43 + heat) << 16) | ((30 + heat * 3 / 4) << 8) | (21 + heat / 3);
                     theme::fill(dc, cell, heatmap);
                 }
-                let inset = self.scale(9);
                 let mut text = RECT {
                     left: left + inset,
                     right: right - inset,
@@ -2024,10 +2126,10 @@ impl View {
                 if column == 0 && self.page != Page::Services {
                     let middle = (content.top + content.bottom) / 2;
                     let depth = branch.map_or(0, |branch| branch.depth.min(14));
-                    let indent = self.scale(depth as i32 * 13);
+                    let indent = px(depth as i32 * 13);
                     let x = text.left + indent;
                     if let Some(branch) = branch.filter(|branch| branch.children) {
-                        let p = self.scale(4);
+                        let p = px(4);
                         let points = if branch.closed {
                             [
                                 POINT { x, y: middle - p },
@@ -2053,10 +2155,10 @@ impl View {
                                 },
                             ]
                         };
-                        theme::stroke(dc, &points, theme::MUTED, self.scale(2).max(1));
+                        theme::stroke(dc, &points, theme::MUTED, px(2).max(1));
                     }
                     let (icon_width, icon_height) = self.row_icon_size;
-                    let icon_x = x + self.scale(25) - icon_width / 2;
+                    let icon_x = x + px(25) - icon_width / 2;
                     let icon_y = middle - icon_height / 2;
                     if icon_width > 0
                         && icon_x + icon_width <= text.right
@@ -2076,18 +2178,12 @@ impl View {
                             }
                         }
                     }
-                    text.left = x + self.scale(41);
+                    text.left = x + px(41);
                 }
                 let value = self.cell(index, column as i32);
                 let number = (self.page == Page::Processes && column > 0)
                     || (self.page == Page::Services && column == 1);
-                if text.right > text.left
-                    && column == 0
-                    && self.page == Page::Processes
-                    && self.row_text.is_some()
-                {
-                    self.row_labels.push((value, text));
-                } else if text.right > text.left {
+                if text.right > text.left {
                     theme::text(
                         dc,
                         if number {
@@ -2125,10 +2221,9 @@ impl View {
             },
             theme::RULE,
         );
-        if selected && draw.nmcd.uItemState & CDIS_FOCUS != 0 {
+        if focused {
             theme::outline(dc, row);
         }
-        CDRF_SKIPDEFAULT as LRESULT
     }
 
     fn selected(&self) -> Option<&Process> {

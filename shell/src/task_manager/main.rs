@@ -23,8 +23,6 @@ mod menu;
 #[cfg(windows)]
 mod performance;
 #[cfg(windows)]
-mod row_text;
-#[cfg(windows)]
 mod sample;
 #[cfg(windows)]
 mod scroll;

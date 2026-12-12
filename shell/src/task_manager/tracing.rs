@@ -198,6 +198,10 @@ impl Trace {
             std::thread::Builder::new()
                 .name("task-manager-etw".into())
                 .spawn(move || unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     ProcessTrace(&consumer, 1, null(), null());
                 })?,
         );

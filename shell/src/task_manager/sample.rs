@@ -82,7 +82,7 @@ impl Sampler {
         self.system = None;
     }
 
-    pub fn snapshot(&mut self) -> std::io::Result<Snapshot> {
+    pub fn snapshot(&mut self, detailed: bool) -> std::io::Result<Snapshot> {
         if self.trace.is_none() && self.trace_error.is_none() {
             match Trace::start() {
                 Ok(trace) => self.trace = Some(trace),
@@ -184,7 +184,7 @@ impl Sampler {
         let ram_percent =
             (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.dwMemoryLoad);
         let memory = performance::memory();
-        let graphs = counters.readings(cpu, &memory);
+        let graphs = counters.readings(cpu, &memory, detailed);
         if let Some(gpu) = &counters.gpu_process {
             for row in &mut processes {
                 row.gpu = Some(gpu.get(&row.pid).copied().unwrap_or(0.0));

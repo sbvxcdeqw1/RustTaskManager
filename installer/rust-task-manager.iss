@@ -6,7 +6,7 @@
 [Setup]
 AppId={{82DAA097-60B5-44BB-BC58-B9449BD8241F}
 AppName=RustTaskManager
-AppVersion=0.1.2
+AppVersion=0.1.3
 AppPublisher=RustTaskManager contributors
 DefaultDirName={autopf}\RustTaskManager
 DisableDirPage=yes

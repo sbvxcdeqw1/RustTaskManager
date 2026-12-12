@@ -154,8 +154,12 @@ impl Inventory {
                 break;
             }
         }
-        self.groups
-            .retain(|name, _| result.iter().any(|entry| &entry.name == name));
+        // Normally no service has disappeared since the previous sample.
+        if self.groups.len() > result.len() {
+            let live: std::collections::HashSet<_> =
+                result.iter().map(|s| s.name.as_str()).collect();
+            self.groups.retain(|name, _| live.contains(name.as_str()));
+        }
         Ok(result)
     }
 }

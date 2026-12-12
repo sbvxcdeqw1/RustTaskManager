@@ -53,6 +53,7 @@ struct Raw {
 #[derive(Default)]
 pub struct Sampler {
     previous: HashMap<u32, Raw>,
+    path_buffer: Vec<u16>,
     system: Option<(u64, u64)>,
     previous_time: Option<Instant>,
     counters: Option<performance::Counters>,
@@ -74,6 +75,7 @@ impl Drop for Handle {
 impl Sampler {
     pub fn pause(&mut self) {
         self.trace = None;
+        self.trace_error = None;
         self.counters = None;
         self.previous.clear();
         self.previous_time = None;
@@ -108,15 +110,15 @@ impl Sampler {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut processes = Vec::new();
-        let mut next = HashMap::new();
+        let mut processes = Vec::with_capacity(self.previous.len());
+        let mut next = HashMap::with_capacity(self.previous.len());
         unsafe {
             if Process32FirstW(handle.0, &mut entry) == 0 {
                 return Err(std::io::Error::last_os_error());
             }
             loop {
                 let pid = entry.th32ProcessID;
-                let (raw, ram, path) = read_process(pid, &mut self.paths);
+                let (raw, ram, path) = read_process(pid, &mut self.paths, &mut self.path_buffer);
                 let delta = raw
                     .and_then(|sample| Some((sample, *self.previous.get(&pid)?)))
                     .filter(|(new, old)| old.start == new.start)
@@ -233,6 +235,7 @@ fn system_times() -> Option<(u64, u64)> {
 fn read_process(
     pid: u32,
     paths: &mut HashMap<(u32, u64), Option<PathBuf>>,
+    path: &mut Vec<u16>,
 ) -> (Option<Raw>, Option<u64>, Option<PathBuf>) {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
@@ -260,7 +263,7 @@ fn read_process(
         paths
             .entry((pid, raw.start))
             .or_insert_with(|| {
-                let mut path = vec![0u16; 32768];
+                path.resize(32768, 0);
                 let mut len = path.len() as u32;
                 (unsafe { QueryFullProcessImageNameW(handle.0, 0, path.as_mut_ptr(), &mut len) }
                     != 0)

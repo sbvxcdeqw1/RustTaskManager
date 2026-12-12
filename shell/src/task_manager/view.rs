@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -135,11 +136,12 @@ enum Request {
 }
 
 struct Update {
+    sampled: bool,
     snapshot: Option<Snapshot>,
     services: Option<io::Result<Vec<services::Service>>>,
     service_action_error: Option<String>,
     startup: Option<Vec<startup::Entry>>,
-    icons: Icons,
+    icons: Arc<Icons>,
 }
 
 thread_local! { static UI: RefCell<Option<View>> = const { RefCell::new(None) }; }
@@ -297,7 +299,7 @@ struct View {
     service_error: Option<String>,
     restarting: HWND,
     startup: Vec<startup::Entry>,
-    icons: Icons,
+    icons: Arc<Icons>,
     trace_error: Option<i32>,
     process_tree: tree::Tree,
     expanded: HashSet<tree::ProcessId>,
@@ -539,7 +541,7 @@ impl View {
                         let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
                         let mut sampler = Sampler::default();
                         let mut services = services::Inventory::default();
-                        let mut icons = Icons::default();
+                        let mut icons = Arc::new(Icons::default());
                         let mut autostart = Vec::new();
                         while let Ok(request) = requests.recv() {
                             let (
@@ -548,6 +550,7 @@ impl View {
                                 mut service_rows,
                                 mut service_action_error,
                             ) = (None, None, None, None);
+                            let sampled = matches!(request, Request::Sample(_));
                             match request {
                                 Request::Close => break,
                                 Request::Pause => {
@@ -574,7 +577,8 @@ impl View {
                             }
 
                             if com {
-                                icons.load(
+                                Icons::load(
+                                    &mut icons,
                                     snapshot
                                         .iter()
                                         .flat_map(|snapshot| {
@@ -595,6 +599,7 @@ impl View {
                             }
                             if results
                                 .send(Update {
+                                    sampled,
                                     snapshot,
                                     services: service_rows,
                                     service_action_error,
@@ -650,7 +655,7 @@ impl View {
                 service_error: None,
                 restarting,
                 startup: Vec::new(),
-                icons: Icons::default(),
+                icons: Arc::new(Icons::default()),
                 trace_error: None,
                 process_tree: tree::Tree::default(),
                 expanded: HashSet::new(),
@@ -705,8 +710,12 @@ impl View {
         while let Ok(update) = self.incoming.try_recv() {
             let service = self.selected_service().map(|row| row.name.clone());
             let selection = self.selected().map(|row| (row.pid, row.start));
-            if let Some(snapshot) = update.snapshot {
+            // A failed process snapshot can still carry valid service rows.
+            // Only a completed Sample request releases the in-flight slot.
+            if update.sampled {
                 self.at_work = false;
+            }
+            if let Some(snapshot) = update.snapshot {
                 let mut live = HashSet::with_capacity(snapshot.processes.len());
                 self.io_totals = [0.0, 0.0];
                 for row in &snapshot.processes {
@@ -739,8 +748,6 @@ impl View {
                     .selected_graph
                     .min(self.graphs.series.len().saturating_sub(1));
                 self.clamp_graph_scroll();
-            } else if update.startup.is_none() && update.services.is_none() {
-                self.at_work = false;
             }
             if let Some(result) = update.services {
                 match result {
@@ -1239,6 +1246,16 @@ impl View {
         }
         let column = self.column;
         let descending = self.descending;
+        // Process labels may come from file metadata and depend on branch size.
+        // Resolve each sort key once, only for rows that actually participate.
+        let keys: Vec<std::cell::OnceCell<String>> = if column == 0 {
+            vec![std::cell::OnceCell::new(); self.rows.len()]
+        } else {
+            Vec::new()
+        };
+        let key = |i: usize, members: usize| {
+            keys[i].get_or_init(|| self.process_label(&self.rows[i], members).to_lowercase())
+        };
         let mut composed = tree::build(
             &self.rows,
             &query,
@@ -1251,19 +1268,17 @@ impl View {
                         .label(row.path.as_deref())
                         .is_some_and(|label| label.to_lowercase().contains(query))
             },
-            |left, right, left_load, right_load| {
-                let value = match column {
-                    0 => self
-                        .process_label(left, left_load.members)
-                        .to_lowercase()
-                        .cmp(&self.process_label(right, right_load.members).to_lowercase()),
-                    1..=5 => order_float(
-                        left_load.resources.metrics[column - 1].available(),
-                        right_load.resources.metrics[column - 1].available(),
-                    ),
-                    _ => Ordering::Equal,
-                };
-                if descending { value.reverse() } else { value }
+            |left, right, left_load, right_load| match column {
+                0 => {
+                    let value = key(left, left_load.members).cmp(key(right, right_load.members));
+                    if descending { value.reverse() } else { value }
+                }
+                1..=5 => order_float(
+                    left_load.resources.metrics[column - 1].available(),
+                    right_load.resources.metrics[column - 1].available(),
+                    descending,
+                ),
+                _ => Ordering::Equal,
             },
         );
         self.indices = std::mem::take(&mut composed.indices);
@@ -1613,7 +1628,7 @@ impl View {
     }
 
     fn rebuild_page(&mut self, query: &str) {
-        let matches = |name: &str| name.to_lowercase().contains(query);
+        let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(query);
         let column = self.column;
         let descending = self.descending;
         let sort = |order: Ordering| if descending { order.reverse() } else { order };
@@ -2480,12 +2495,23 @@ fn filter_action() {
     });
 }
 
-fn order_float(left: Option<f64>, right: Option<f64>) -> Ordering {
+fn order_float(left: Option<f64>, right: Option<f64>, descending: bool) -> Ordering {
     match (left, right) {
-        (Some(left), Some(right)) => left.total_cmp(&right),
-        (None, Some(_)) => Ordering::Less,
-        (Some(_), None) => Ordering::Greater,
+        (Some(a), Some(b)) if descending => b.total_cmp(&a),
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
         _ => Ordering::Equal,
+    }
+}
+
+#[test]
+fn unavailable_metrics_follow_real_zeroes_in_both_directions() {
+    for descending in [true, false] {
+        let mut samples = [None, Some(0.), Some(2.)];
+        samples.sort_by(|a, b| order_float(*a, *b, descending));
+        assert_eq!(samples[2], None);
+        assert_eq!(samples[0], Some(if descending { 2. } else { 0. }));
     }
 }
 

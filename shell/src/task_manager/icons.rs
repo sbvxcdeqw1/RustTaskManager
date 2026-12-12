@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -18,14 +19,18 @@ pub struct Icons {
 }
 
 impl Icons {
-    pub fn load<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+    pub fn load<'a>(cache: &mut Arc<Self>, paths: impl IntoIterator<Item = &'a PathBuf>) {
         let mut seen = HashSet::new();
         let queue: Vec<_> = paths
             .into_iter()
-            .filter(|path| !self.indices.contains_key(*path) && seen.insert(*path))
+            .filter(|path| !cache.indices.contains_key(*path) && seen.insert(*path))
             .take(28)
             .cloned()
             .collect();
+        if queue.is_empty() {
+            return;
+        }
+        let icons = Arc::make_mut(cache);
         for path in queue {
             let filename: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             let mut info = SHFILEINFOW::default();
@@ -39,16 +44,17 @@ impl Icons {
                 )
             };
             if images != 0 {
-                self.images = images;
+                icons.images = images;
             }
             if path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
                 && let Some(name) = file_name(&filename)
             {
-                self.names.insert(path.clone(), name);
+                icons.names.insert(path.clone(), name);
             }
-            self.indices
+            icons
+                .indices
                 .insert(path, (images != 0).then_some(info.iIcon));
         }
     }

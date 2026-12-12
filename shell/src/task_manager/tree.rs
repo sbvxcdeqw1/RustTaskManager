@@ -146,7 +146,7 @@ pub fn build(
     applications_only: bool,
     expanded: &HashSet<ProcessId>,
     matches_name: impl Fn(&Process, &str) -> bool,
-    order: impl Fn(&Process, &Process, Branch, Branch) -> Ordering,
+    order: impl Fn(usize, usize, Branch, Branch) -> Ordering,
 ) -> Tree {
     let mut list = Tree {
         branches: vec![Branch::default(); rows.len()],
@@ -241,7 +241,7 @@ pub fn build(
         .collect();
     let sort = |indices: &mut Vec<usize>| {
         indices.sort_unstable_by(|&a, &b| {
-            order(&rows[a], &rows[b], totals[a], totals[b]).then(rows[a].pid.cmp(&rows[b].pid))
+            order(a, b, totals[a], totals[b]).then(rows[a].pid.cmp(&rows[b].pid))
         })
     };
     sort(&mut apps);
@@ -349,7 +349,7 @@ mod tests {
             row(101, 100, 52, false),
             row(102, 1, 55, false),
         ];
-        let compare = |a: &Process, b: &Process, _, _| a.pid.cmp(&b.pid);
+        let compare = |a: usize, b: usize, _, _| rows[a].pid.cmp(&rows[b].pid);
         let expanded = HashSet::from([(100, Some(50))]);
         let opened = build(&rows, "", false, &expanded, query, compare);
         assert_eq!(opened.indices, [APPLICATIONS, 0, 1, BACKGROUND, 2]);
@@ -381,7 +381,7 @@ mod tests {
         rows[2].path = Some(root.join("Temp").join("dwm.exe"));
 
         let output = build(&rows, "", false, &HashSet::new(), query, |a, b, _, _| {
-            a.pid.cmp(&b.pid)
+            rows[a].pid.cmp(&rows[b].pid)
         });
         assert_eq!(output.indices, [BACKGROUND, 1, 2, WINDOWS, 0]);
         assert_eq!(output.background, 2);
@@ -418,7 +418,7 @@ mod tests {
         }
 
         let output = build(&rows, "", false, &HashSet::new(), query, |a, b, _, _| {
-            a.pid.cmp(&b.pid)
+            rows[a].pid.cmp(&rows[b].pid)
         });
         assert_eq!(output.indices, [BACKGROUND, 0, 1, 2, 3, 4, WINDOWS, 5, 6]);
         for item in &mut rows[..background.len()] {
@@ -437,7 +437,7 @@ mod tests {
         ];
         rows[1].name = "svchost.exe".into();
         rows[2].name = "System".into();
-        let order = |a: &Process, b: &Process, _, _| b.pid.cmp(&a.pid);
+        let order = |a: usize, b: usize, _, _| rows[b].pid.cmp(&rows[a].pid);
         let full = build(&rows, "", false, &HashSet::new(), query, order);
         assert_eq!(
             full.indices,

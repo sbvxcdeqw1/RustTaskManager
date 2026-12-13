@@ -617,9 +617,7 @@ pub fn disk_rate(bytes_per_second: f64) -> String {
     if megabytes == 0.0 {
         "0 МБ/с".into()
     } else if megabytes < 0.01 {
-        let digits = format!("{megabytes:.6}");
-        let compact = digits.trim_end_matches('0').trim_end_matches('.');
-        format!("{} МБ/с", compact.replace('.', ","))
+        format!("{megabytes:.3} МБ/с").replace('.', ",")
     } else {
         format!("{megabytes:.2} МБ/с").replace('.', ",")
     }
@@ -680,7 +678,9 @@ mod tests {
     #[test]
     fn disk_rate_keeps_megabytes_for_small_and_large_samples() {
         assert_eq!(super::disk_rate(0.0), "0 МБ/с");
-        assert_eq!(super::disk_rate(800.0), "0,0008 МБ/с");
+        assert_eq!(super::disk_rate(800.0), "0,001 МБ/с");
+        assert_eq!(super::disk_rate(100.0), "0,000 МБ/с");
+        assert_eq!(super::disk_rate(4_107.0), "0,004 МБ/с");
         assert_eq!(super::disk_rate(42_000.0), "0,04 МБ/с");
         assert_eq!(super::disk_rate(17_500_000.0), "17,50 МБ/с");
     }

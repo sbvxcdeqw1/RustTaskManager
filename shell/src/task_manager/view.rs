@@ -1581,19 +1581,24 @@ impl View {
             );
             return true;
         }
-        if !matches!(id, RUN_TASK | END_TASK | FILTER | ELEVATE | RESTART_SERVICE)
-            && !(NAV..NAV + NAV_ITEMS.len()).contains(&id)
+        let is_navigation = (NAV..NAV + NAV_ITEMS.len()).contains(&id);
+        if !matches!(id, RUN_TASK | END_TASK | FILTER | ELEVATE | RESTART_SERVICE) && !is_navigation
         {
             return false;
         }
         let dc = draw.hDC;
         let rect = draw.rcItem;
         let pressed = draw.itemState & ODS_SELECTED != 0;
-        if (NAV..NAV + NAV_ITEMS.len()).contains(&id) {
+        let focused = draw.itemState & ODS_FOCUS != 0;
+        if is_navigation {
             let index = id - NAV;
             let active = index == self.page.index();
             theme::fill(dc, rect, theme::BAR);
-            if active || pressed || (id == SETTINGS && chrome::button_is_hot(draw.hwndItem)) {
+            if active
+                || pressed
+                || focused
+                || (id == SETTINGS && chrome::button_is_hot(draw.hwndItem))
+            {
                 theme::rounded(dc, rect, self.scale(9), theme::SELECTED);
             }
             if active {
@@ -1665,9 +1670,9 @@ impl View {
                 },
                 DT_CENTER,
             );
-        }
-        if id != SETTINGS && draw.itemState & ODS_FOCUS != 0 {
-            theme::keyboard_focus(dc, rect);
+            if focused {
+                theme::keyboard_focus(dc, rect);
+            }
         }
         true
     }
